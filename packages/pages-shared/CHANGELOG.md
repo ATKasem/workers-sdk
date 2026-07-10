@@ -1,5 +1,12 @@
 # @cloudflare/pages-shared
 
+## 0.13.157
+
+### Patch Changes
+
+- Updated dependencies [[`7692a61`](https://github.com/cloudflare/workers-sdk/commit/7692a6119f49d11289af4ec8cdf9afe95604ef36), [`7692a61`](https://github.com/cloudflare/workers-sdk/commit/7692a6119f49d11289af4ec8cdf9afe95604ef36)]:
+  - miniflare@4.20260708.2
+
 ## 0.13.156
 
 ### Patch Changes
