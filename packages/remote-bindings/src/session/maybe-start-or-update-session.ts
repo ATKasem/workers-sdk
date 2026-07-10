@@ -1,20 +1,14 @@
 import assert from "node:assert";
-import {
-	getBindingLocalSupport,
-	getCloudflareComplianceRegion,
-} from "@cloudflare/workers-utils";
-import { readConfig } from "../../config";
-import { requireApiToken, requireAuth } from "../../user";
-import { convertConfigBindingsToStartWorkerBindings } from "../startDevWorker";
+import { getBindingLocalSupport } from "@cloudflare/workers-utils";
 import { startRemoteProxySession } from "./start-remote-proxy-session";
-import type { CfAccount } from "../../dev/create-worker-preview";
+import type { RemoteBindingsLogger } from "../logger";
+import type { RemoteProxySession } from "./start-remote-proxy-session";
 import type {
 	AsyncHook,
 	Binding,
-	StartDevWorkerInput,
-} from "../startDevWorker/types";
-import type { RemoteProxySession } from "./start-remote-proxy-session";
-import type { Config } from "@cloudflare/workers-utils";
+	CfAccount,
+	Config,
+} from "@cloudflare/workers-utils";
 
 export * from "./start-remote-proxy-session";
 
@@ -34,29 +28,26 @@ export function pickRemoteBindings(
 	);
 }
 
-type WranglerConfigObject = {
-	/** The path to the wrangler config file */
-	path: string;
-	/** The target environment */
-	environment?: string;
-};
-
-type WorkerConfigObject = {
+export type RemoteProxyWorker = {
 	/** The name of the worker */
 	name?: string;
 	/** The Worker's bindings */
-	bindings: NonNullable<StartDevWorkerInput["bindings"]>;
+	bindings: Record<string, Binding>;
 	/** If running in a non-public compliance region, set this here. */
 	complianceRegion?: Config["compliance_region"];
 	/** Id of the account owning the worker */
-	account_id?: Config["account_id"];
+	accountId?: Config["account_id"];
 };
+
+export interface MaybeStartOrUpdateRemoteProxySessionOptions {
+	auth?: AsyncHook<CfAccount>;
+	logger?: RemoteBindingsLogger;
+}
 
 /**
  * Utility for potentially starting or updating a remote proxy session.
  *
- * @param wranglerOrWorkerConfigObject either a file path to a wrangler configuration file or an object containing the name of
- *                                 the target worker alongside its bindings.
+ * @param worker the normalized target worker and its bindings
  * @param preExistingRemoteProxySessionData the optional data of a pre-existing remote proxy session if there was one, this
  *                                          argument can be omitted or set to null if there is no pre-existing remote proxy session
  * @param auth the authentication information for establishing the remote proxy connection
@@ -64,36 +55,20 @@ type WorkerConfigObject = {
  *          defining any remote bindings), the data associated to the created/updated remote proxy session otherwise.
  */
 export async function maybeStartOrUpdateRemoteProxySession(
-	wranglerOrWorkerConfigObject: WranglerConfigObject | WorkerConfigObject,
+	worker: RemoteProxyWorker,
 	preExistingRemoteProxySessionData?: {
 		session: RemoteProxySession;
 		remoteBindings: Record<string, Binding>;
 		auth?: AsyncHook<CfAccount> | undefined;
 	} | null,
-	auth?: AsyncHook<CfAccount> | undefined
+	options: MaybeStartOrUpdateRemoteProxySessionOptions = {}
 ): Promise<{
 	session: RemoteProxySession;
 	remoteBindings: Record<string, Binding>;
 	auth?: AsyncHook<CfAccount> | undefined;
 } | null> {
-	let config: Config | undefined;
-	if ("path" in wranglerOrWorkerConfigObject) {
-		const wranglerConfigObject = wranglerOrWorkerConfigObject;
-		config = readConfig({
-			config: wranglerConfigObject.path,
-			env: wranglerConfigObject.environment,
-		});
-
-		wranglerOrWorkerConfigObject = {
-			name: config.name ?? "worker",
-			complianceRegion: getCloudflareComplianceRegion(config),
-			bindings: convertConfigBindingsToStartWorkerBindings(config) ?? {},
-		};
-	}
-
-	const workerConfigObject = wranglerOrWorkerConfigObject;
-
-	const remoteBindings = pickRemoteBindings(workerConfigObject.bindings);
+	const { auth, logger } = options;
+	const remoteBindings = pickRemoteBindings(worker.bindings);
 
 	const authSameAsBefore = deepStrictEqual(
 		auth,
@@ -110,16 +85,11 @@ export async function maybeStartOrUpdateRemoteProxySession(
 		}
 
 		remoteProxySession = await startRemoteProxySession(remoteBindings, {
-			workerName: workerConfigObject.name,
-			complianceRegion: workerConfigObject.complianceRegion,
-			auth: getAuthHook(
-				auth,
-				workerConfigObject.account_id
-					? {
-							account_id: workerConfigObject.account_id,
-						}
-					: config
-			),
+			workerName: worker.name,
+			complianceRegion: worker.complianceRegion,
+			accountId: worker.accountId,
+			auth,
+			logger,
 		});
 	} else {
 		// The auth values haven't changed so we can reuse the pre-existing session
@@ -134,16 +104,11 @@ export async function maybeStartOrUpdateRemoteProxySession(
 			if (!remoteProxySession) {
 				if (Object.keys(remoteBindings).length > 0) {
 					remoteProxySession = await startRemoteProxySession(remoteBindings, {
-						workerName: workerConfigObject.name,
-						complianceRegion: workerConfigObject.complianceRegion,
-						auth: getAuthHook(
-							auth,
-							workerConfigObject.account_id
-								? {
-										account_id: workerConfigObject.account_id,
-									}
-								: config
-						),
+						workerName: worker.name,
+						complianceRegion: worker.complianceRegion,
+						accountId: worker.accountId,
+						auth,
+						logger,
 					});
 				}
 			} else {
@@ -164,35 +129,6 @@ export async function maybeStartOrUpdateRemoteProxySession(
 		remoteBindings,
 		auth,
 	};
-}
-
-/**
- * Gets the auth hook to use for the remote proxy session, this is either the user provided auth
- * hook if there is one, or an ad-hoc hook created using the account_id from the user's wrangler
- * config file otherwise.
- *
- * @param auth the auth hook provided by the user if any
- * @param config the user's wrangler config if any
- * @returns the auth hook to pass to the startRemoteProxy session function if any
- */
-function getAuthHook(
-	auth: AsyncHook<CfAccount> | undefined,
-	config: Pick<Config, "account_id"> | undefined
-): AsyncHook<CfAccount> | undefined {
-	if (auth) {
-		return auth;
-	}
-
-	if (config?.account_id) {
-		return async () => {
-			return {
-				accountId: await requireAuth(config),
-				apiToken: requireApiToken(),
-			};
-		};
-	}
-
-	return undefined;
 }
 
 function deepStrictEqual(source: unknown, target: unknown): boolean {
